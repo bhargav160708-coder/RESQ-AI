@@ -36,6 +36,17 @@ import {
   Zap,
 } from 'lucide-react'
 import DisasterMap from './DisasterMap.jsx'
+import {
+  buildCaptureGeoJSON,
+  buildReportRows,
+  findNearbyFacilities,
+  getSupportedFileType,
+  MAX_ANALYSIS_IMAGE_SIZE,
+  MAX_GEOJSON_SIZE,
+  parseReferenceGeoJSON,
+  parseUavMetadata,
+  toCSV,
+} from './lib/disaster-response.js'
 import './App.css'
 
 const navigation = [
@@ -104,7 +115,7 @@ function Sidebar({ active, onNavigate, open, onClose }) {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="sidebar-status"><span className="pulse-dot" /><span>All systems operational</span></div>
+          <div className="sidebar-status"><span className="pulse-dot" /><span>Demo environment · no live feeds</span></div>
           <div className="profile">
             <div className="avatar">JM</div>
             <div className="profile-copy"><strong>Jordan Miller</strong><small>Incident Commander</small></div>
@@ -148,7 +159,15 @@ function StatCard({ stat }) {
   )
 }
 
-function MapPanel() {
+function MapPanel({ assessments, missions }) {
+  const capturePoints = assessments.filter(({ metadata }) => metadata?.gnss).length
+  const referenceDatasets = missions.filter(({ referenceFeatureCollection }) => referenceFeatureCollection)
+    .map(({ name, referenceFileName, referenceFeatureCollection }) => ({
+      missionName: name,
+      fileName: referenceFileName,
+      featureCollection: referenceFeatureCollection,
+    }))
+  const referenceFeatureCount = referenceDatasets.reduce((count, dataset) => count + dataset.featureCollection.features.length, 0)
   return (
     <section className="panel map-panel" id="disaster-map">
       <SectionHeading
@@ -157,39 +176,46 @@ function MapPanel() {
       >
         <span className="panel-subtitle">SIMULATED DEMO DATA <span className="separator-dot">·</span> Chennai, India</span>
       </SectionHeading>
-      <DisasterMap />
+      <DisasterMap assessments={assessments} referenceDatasets={referenceDatasets} />
       <div className="map-footer">
         <div><span className="map-footer-icon"><MapPin size={15} /></span><span><strong>8 simulated locations</strong><small>Across 5 categories</small></span></div>
         <div><span className="map-footer-icon map-footer-orange"><Layers3 size={15} /></span><span><strong>1 simulated flood zone</strong><small>Illustrative overlay</small></span></div>
+        <div><span className="map-footer-icon"><Compass size={15} /></span><span><strong>{capturePoints} UAV capture point{capturePoints === 1 ? '' : 's'}</strong><small>Reported GNSS · not detections</small></span></div>
+        <div><span className="map-footer-icon"><Layers3 size={15} /></span><span><strong>{referenceFeatureCount} imported road/facility feature{referenceFeatureCount === 1 ? '' : 's'}</strong><small>User-provided · status unverified</small></span></div>
         <span className="map-expand-label">SIMULATED DEMO DATA</span>
       </div>
     </section>
   )
 }
 
-function AgentsPanel() {
+function AgentsPanel({ results = null }) {
+  const agentIcons = [ScanLine, Building2, Compass, Zap, Route]
   return (
     <section className="panel agents-panel" id="ai-analysis">
       <SectionHeading
-        eyebrow="SIMULATED AGENT WORKFLOW"
-        title="Demo agent status"
-        action={<button className="icon-button more-button" aria-label="More agent options"><MoreHorizontal size={20} /></button>}
+        eyebrow={results ? 'MISSION-SPECIFIC AGENT WORKFLOW' : 'SIMULATED AGENT WORKFLOW'}
+        title={results ? 'Assessment agents' : 'Demo agent status'}
       >
-        <span className="panel-subtitle">5 simulated agents · not Gemini results</span>
+        <span className="panel-subtitle">{results ? 'Real workflow results · status reflects evidence availability' : '5 simulated agents · not Gemini results'}</span>
       </SectionHeading>
       <div className="agent-list">
-        {agents.map(({ name, detail, status, icon: Icon, progress, color }) => (
-          <div className="agent-row" key={name}>
-            <div className={`agent-icon agent-${color}`}><Icon size={16} /></div>
-            <div className="agent-main">
-              <div className="agent-name-row"><strong>{name}</strong><span className={`agent-status status-${status.toLowerCase()}`}><i />{status}</span></div>
-              <small>{detail}</small>
-              <div className="progress-track"><span className={`progress-${color}`} style={{ width: `${progress}%` }} /></div>
+        {(results || agents).map((agent, index) => {
+          const Icon = agent.icon || agentIcons[index]
+          const status = agent.status
+          const summary = agent.summary || agent.detail
+          return (
+            <div className="agent-row" key={agent.name}>
+              <div className={`agent-icon agent-${agent.color || ['blue', 'orange', 'cyan', 'violet', 'green'][index]}`}><Icon size={16} /></div>
+              <div className="agent-main">
+                <div className="agent-name-row"><strong>{agent.name}</strong><span className={`agent-status status-${status.toLowerCase()}`}><i />{status}</span></div>
+                <small>{summary}</small>
+                {agent.progress !== undefined && <div className="progress-track"><span className={`progress-${agent.color}`} style={{ width: `${agent.progress}%` }} /></div>}
+              </div>
             </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
-      <div className="agent-footnote"><Bot size={14} /> Simulated statuses only; no agent workflow is running.</div>
+      <div className="agent-footnote"><Bot size={14} /> {results ? 'Geospatial findings are limited to supplied metadata; no detection coordinates are inferred.' : 'Simulated statuses only; no agent workflow is running.'}</div>
     </section>
   )
 }
@@ -198,11 +224,10 @@ function ActivityTable() {
   return (
     <section className="panel activity-panel" id="reports">
       <SectionHeading
-        eyebrow="LATEST INTELLIGENCE"
+        eyebrow="SAMPLE INTELLIGENCE"
         title="Recent detections"
-        action={<button className="text-button"><span className="filter-mark">☷</span> Filter <ChevronDown size={14} /></button>}
       >
-        <span className="panel-subtitle">AI-verified events from active mission</span>
+        <span className="panel-subtitle">Simulated sample events · not mission findings</span>
       </SectionHeading>
       <div className="table-scroll">
         <table>
@@ -248,33 +273,13 @@ const initialMissionDetails = {
   description: '',
 }
 
-const supportedFileTypes = {
-  jpg: { kind: 'image', label: 'JPEG' },
-  jpeg: { kind: 'image', label: 'JPEG' },
-  png: { kind: 'image', label: 'PNG' },
-  webp: { kind: 'image', label: 'WEBP' },
-  mp4: { kind: 'video', label: 'MP4' },
-  mov: { kind: 'video', label: 'MOV' },
-}
-
-function getSupportedFileType(file) {
-  const extension = file.name.split('.').pop()?.toLowerCase()
-  if (extension && Object.hasOwn(supportedFileTypes, extension)) {
-    return supportedFileTypes[extension]
-  }
-
-  if (extension === file.name.toLowerCase()) {
-    const typeByMime = {
-      'image/jpeg': supportedFileTypes.jpeg,
-      'image/png': supportedFileTypes.png,
-      'image/webp': supportedFileTypes.webp,
-      'video/mp4': supportedFileTypes.mp4,
-      'video/quicktime': supportedFileTypes.mov,
-    }
-    return typeByMime[file.type] || null
-  }
-
-  return null
+function downloadTextFile(filename, mimeType, content) {
+  const blobUrl = URL.createObjectURL(new Blob([content], { type: mimeType }))
+  const link = document.createElement('a')
+  link.href = blobUrl
+  link.download = filename.replace(/[\\/:*?"<>|]/g, '_')
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0)
 }
 
 function formatFileSize(size) {
@@ -283,12 +288,15 @@ function formatFileSize(size) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function AnalysisPage({ missions, onNavigate }) {
+function AnalysisPage({ missions, assessments, onSaveAssessment, onNavigate }) {
   const imageOptions = missions.flatMap((mission) => mission.files
     .filter((item) => item.kind === 'image' && item.file)
     .map((item) => ({
       id: `${mission.id}:${item.id}`,
       missionName: mission.name,
+      metadata: item.metadata,
+      referenceFeatureCollection: mission.referenceFeatureCollection,
+      referenceFileName: mission.referenceFileName,
       file: item.file,
       name: item.name,
       mimeType: item.file.type || ({
@@ -298,10 +306,10 @@ function AnalysisPage({ missions, onNavigate }) {
       }[item.type] || ''),
     })))
   const [selectedImageId, setSelectedImageId] = useState('')
-  const [analysis, setAnalysis] = useState(null)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [error, setError] = useState('')
   const selectedImage = imageOptions.find(({ id }) => id === selectedImageId) || imageOptions[0]
+  const assessment = assessments.find(({ imageId }) => imageId === selectedImage?.id)
 
   const startAnalysis = async () => {
     if (!selectedImage) {
@@ -310,7 +318,6 @@ function AnalysisPage({ missions, onNavigate }) {
     }
 
     setError('')
-    setAnalysis(null)
     setIsAnalyzing(true)
     try {
       const formData = new FormData()
@@ -318,6 +325,7 @@ function AnalysisPage({ missions, onNavigate }) {
         ? new File([selectedImage.file], selectedImage.name, { type: selectedImage.mimeType })
         : selectedImage.file
       formData.append('image', image, selectedImage.name)
+      if (selectedImage.metadata) formData.append('metadata', JSON.stringify(selectedImage.metadata))
       const response = await fetch('/api/analyze', { method: 'POST', body: formData })
       const body = await response.json().catch(() => null)
       if (!response.ok) {
@@ -326,7 +334,31 @@ function AnalysisPage({ missions, onNavigate }) {
       if (body?.source !== 'gemini' || !body.analysis) {
         throw new Error('The server returned an invalid analysis response.')
       }
-      setAnalysis(body.analysis)
+      const nearbyFacilities = findNearbyFacilities(
+        selectedImage.metadata?.gnss,
+        selectedImage.referenceFeatureCollection,
+      )
+      const agentsWithSpatialContext = body.agents?.map((agent) => agent.name === 'Geospatial Agent'
+        ? {
+            ...agent,
+            status: nearbyFacilities.status === 'available' ? 'partial' : 'unavailable',
+            summary: nearbyFacilities.status === 'available'
+              ? `Nearest imported facility is ${nearbyFacilities.facilities[0].name} at ${nearbyFacilities.facilities[0].distanceKm.toFixed(2)} km straight-line. No route or access status is known.`
+              : nearbyFacilities.status === 'missing_capture_coordinates'
+                ? 'Capture coordinates are missing; facility proximity cannot be calculated.'
+                : 'No imported facility reference data; facility proximity cannot be calculated.',
+          }
+        : agent)
+      onSaveAssessment(selectedImage.id, {
+        ...body,
+        agents: agentsWithSpatialContext || body.agents,
+        imageId: selectedImage.id,
+        missionName: selectedImage.missionName,
+        imageName: selectedImage.name,
+        metadata: selectedImage.metadata,
+        nearbyFacilities,
+        referenceFileName: selectedImage.referenceFileName,
+      })
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to analyze this image. Please try again.')
     } finally {
@@ -342,14 +374,14 @@ function AnalysisPage({ missions, onNavigate }) {
           <h1>AI analysis<span className="title-period">.</span></h1>
           <p>Request a visual assessment of a submitted mission image.</p>
         </div>
-        <div className="local-data-note"><ShieldCheck size={16} /><span><strong>Server-side analysis</strong><small>Only the selected image is sent when you start</small></span></div>
+        <div className="local-data-note"><ShieldCheck size={16} /><span><strong>Server-side analysis</strong><small>Selected image and optional metadata sent when started</small></span></div>
       </div>
 
       <div className="analysis-layout">
         <section className="panel analysis-request-panel" aria-labelledby="analysis-request-heading">
           <div className="mission-section-heading">
             <div className="mission-step">01</div>
-            <div><h2 id="analysis-request-heading">Choose mission imagery</h2><p>Your image is sent securely to the server for Gemini analysis.</p></div>
+            <div><h2 id="analysis-request-heading">Choose mission imagery</h2><p>Your selected image and optional capture metadata are sent securely to the server for analysis.</p></div>
           </div>
           {imageOptions.length ? (
             <label className="analysis-image-picker" htmlFor="analysis-image">
@@ -359,7 +391,6 @@ function AnalysisPage({ missions, onNavigate }) {
                 value={selectedImage?.id || ''}
                 onChange={(event) => {
                   setSelectedImageId(event.target.value)
-                  setAnalysis(null)
                   setError('')
                 }}
                 disabled={isAnalyzing}
@@ -382,7 +413,7 @@ function AnalysisPage({ missions, onNavigate }) {
           {selectedImage && (
             <div className="analysis-selected-image">
               <FileImage size={15} />
-              <span><strong>{selectedImage.name}</strong><small>{selectedImage.missionName} · image only</small></span>
+              <span><strong>{selectedImage.name}</strong><small>{selectedImage.missionName} · image only{selectedImage.metadata?.capturedAt ? ` · ${selectedImage.metadata.capturedAt}` : ''}</small></span>
             </div>
           )}
           {error && <div className="analysis-message analysis-error" role="alert"><AlertCircle size={16} />{error}</div>}
@@ -397,10 +428,10 @@ function AnalysisPage({ missions, onNavigate }) {
           </button>
         </section>
 
-        <AgentsPanel />
+        <AgentsPanel results={assessment?.agents} />
       </div>
 
-      {analysis && (
+      {assessment && (
         <section className="panel analysis-results-panel" aria-labelledby="analysis-results-heading">
           <div className="analysis-results-heading">
             <div>
@@ -413,43 +444,69 @@ function AnalysisPage({ missions, onNavigate }) {
 
           <div className="analysis-urgency">
             <span>RESCUE URGENCY</span>
-            <strong>{analysis.rescueUrgency.level}</strong>
-            <p>{analysis.rescueUrgency.explanation}</p>
-            <small>Evidence: {analysis.rescueUrgency.evidence}</small>
+            <strong>{assessment.analysis.rescueUrgency.level}</strong>
+            <p>{assessment.analysis.rescueUrgency.explanation}</p>
+            <small>Evidence: {assessment.analysis.rescueUrgency.evidence} · Model-reported confidence: {Math.round(assessment.analysis.rescueUrgency.confidence * 100)}% (uncalibrated)</small>
           </div>
+          <div className="assessment-caveat" role="note">Confidence values are model-reported and uncalibrated. All locations, measurements, and people counts require field verification.</div>
 
           <div className="analysis-result-grid">
             <section>
               <h3>Detected objects</h3>
-              {analysis.detectedObjects.length
-                ? <ul>{analysis.detectedObjects.map((item, index) => <li key={`object-${index}`}><strong>{item.category}</strong><span>{item.description}</span><small>Evidence: {item.evidence}</small></li>)}</ul>
+              {assessment.analysis.detectedObjects.length
+                ? <ul>{assessment.analysis.detectedObjects.map((item, index) => <li key={`object-${index}`}><strong>{item.category}</strong><span>{item.description}</span><small>Evidence: {item.evidence} · Model-reported confidence: {Math.round(item.confidence * 100)}%</small></li>)}</ul>
                 : <p className="analysis-no-items">No relevant objects confidently identified.</p>}
             </section>
             <section>
               <h3>Visible damage</h3>
-              {analysis.visibleDamage.length
-                ? <ul>{analysis.visibleDamage.map((item, index) => <li key={`damage-${index}`}><strong>{item.severity} severity</strong><span>{item.description}</span><small>Evidence: {item.evidence}</small></li>)}</ul>
+              {assessment.analysis.visibleDamage.length
+                ? <ul>{assessment.analysis.visibleDamage.map((item, index) => <li key={`damage-${index}`}><strong>{item.severity} severity</strong><span>{item.description}</span><small>Evidence: {item.evidence} · Model-reported confidence: {Math.round(item.confidence * 100)}%</small></li>)}</ul>
                 : <p className="analysis-no-items">No visible damage was confidently identified.</p>}
             </section>
             <section>
               <h3>Possible affected areas</h3>
-              {analysis.possibleAffectedAreas.length
-                ? <ul>{analysis.possibleAffectedAreas.map((item, index) => <li key={`area-${index}`}><span>{item.description}</span><small>Evidence: {item.evidence}</small></li>)}</ul>
+              {assessment.analysis.possibleAffectedAreas.length
+                ? <ul>{assessment.analysis.possibleAffectedAreas.map((item, index) => <li key={`area-${index}`}><span>{item.description}</span><small>Evidence: {item.evidence} · Model-reported confidence: {Math.round(item.confidence * 100)}%</small></li>)}</ul>
                 : <p className="analysis-no-items">No affected area could be identified from the image.</p>}
             </section>
             <section>
               <h3>Recommended response actions</h3>
-              {analysis.recommendedActions.length
-                ? <ul>{analysis.recommendedActions.map((item, index) => <li key={`action-${index}`}><strong>{item.action}</strong><span>{item.rationale}</span><small>Evidence: {item.evidence}</small></li>)}</ul>
+              {assessment.analysis.recommendedActions.length
+                ? <ul>{assessment.analysis.recommendedActions.map((item, index) => <li key={`action-${index}`}><strong>{item.action}</strong><span>{item.rationale}</span><small>Evidence: {item.evidence} · Model-reported confidence: {Math.round(item.confidence * 100)}%</small></li>)}</ul>
                 : <p className="analysis-no-items">No specific actions were recommended.</p>}
             </section>
             <section className="analysis-limitations">
               <h3>Uncertainty & limitations</h3>
-              {analysis.uncertaintyAndLimitations.length
-                ? <ul>{analysis.uncertaintyAndLimitations.map((item, index) => <li key={`limitation-${index}`}>{item}</li>)}</ul>
+              {assessment.analysis.uncertaintyAndLimitations.length
+                ? <ul>{assessment.analysis.uncertaintyAndLimitations.map((item, index) => <li key={`limitation-${index}`}>{item}</li>)}</ul>
                 : <p className="analysis-no-items">No additional limitations were reported.</p>}
               <p>Do not use this visual assessment as a substitute for field verification. It does not establish GPS coordinates, casualty counts, or damage measurements.</p>
             </section>
+          </div>
+          <section className="assessment-planning" aria-labelledby="assessment-planning-heading">
+            <h3 id="assessment-planning-heading">Evidence-based response planning</h3>
+            <p><strong>{assessment.priority.priority}</strong>{assessment.priority.score === null ? '' : ` · ${assessment.priority.score}/100 heuristic score`}</p>
+            <small>Scoring: urgency critical/high/moderate/low = 40/30/20/8; highest visible damage critical/high/moderate/low = 25/20/12/4; people +20, infrastructure +10, affected area +5. Priority bands: P1 ≥70, P2 ≥45, P3 ≥20, otherwise P4. No positive evidence = unscored.</small>
+            <small>{assessment.priority.scoringNote}</small>
+            {assessment.priority.reasons.length > 0 && <ul>{assessment.priority.reasons.map((reason) => <li key={reason.factor}><strong>{reason.factor} (+{reason.points})</strong><span>{reason.evidence}</span></li>)}</ul>}
+            <h4>Resource types to consider</h4>
+            {assessment.resourceRecommendations.length
+              ? <ul>{assessment.resourceRecommendations.map((item) => <li key={item.resource}><strong>{item.resource}</strong><span>{item.rationale} Evidence: {item.evidence}</span></li>)}</ul>
+              : <p className="analysis-no-items">No specific resource recommendation is supported by current findings.</p>}
+            <p className="assessment-geo-note">{assessment.metadata?.gnss
+              ? `UAV capture point: ${assessment.metadata.gnss.latitude}, ${assessment.metadata.gnss.longitude}. Detections are not projected to these coordinates. Positional accuracy is unverified.`
+              : 'No GNSS capture point was supplied; geographic detection locations are unavailable.'}</p>
+            <h4>Imported facility proximity</h4>
+            {assessment.nearbyFacilities.status === 'available'
+              ? <ul>{assessment.nearbyFacilities.facilities.map((facility) => <li key={`${facility.name}-${facility.coordinates.join(',')}`}><strong>{facility.name}</strong><span>{facility.distanceKm.toFixed(2)} km straight-line from the UAV capture point · {facility.source}. This is not a travel distance; route safety/accessibility is unknown.</span></li>)}</ul>
+              : <p className="analysis-no-items">{assessment.nearbyFacilities.status === 'missing_capture_coordinates'
+                ? 'Capture coordinates are missing; facility distances are unavailable.'
+                : 'No imported facility reference data; nearby-facility reasoning is unavailable.'}</p>}
+            {assessment.referenceFileName && <small>Reference source: {assessment.referenceFileName}</small>}
+          </section>
+          <div className="report-actions" aria-label="Export assessment">
+            <button type="button" className="text-button" onClick={() => downloadTextFile(`${assessment.imageName}-findings.csv`, 'text/csv;charset=utf-8', toCSV(buildReportRows(assessment.analysis)))}>Export findings CSV</button>
+            <button type="button" className="text-button" onClick={() => downloadTextFile(`${assessment.imageName}-capture.geojson`, 'application/geo+json', JSON.stringify(buildCaptureGeoJSON(assessment.metadata, assessment.missionName), null, 2))}>Export capture GeoJSON</button>
           </div>
         </section>
       )}
@@ -460,6 +517,9 @@ function AnalysisPage({ missions, onNavigate }) {
 function MissionUploadPage({ missions, onSave }) {
   const [details, setDetails] = useState(initialMissionDetails)
   const [files, setFiles] = useState([])
+  const [referenceFeatureCollection, setReferenceFeatureCollection] = useState(null)
+  const [referenceFileName, setReferenceFileName] = useState('')
+  const [referenceError, setReferenceError] = useState('')
   const [fieldErrors, setFieldErrors] = useState({})
   const [feedback, setFeedback] = useState(null)
   const [isDragging, setIsDragging] = useState(false)
@@ -480,7 +540,7 @@ function MissionUploadPage({ missions, onSave }) {
 
     incomingFiles.forEach((file, index) => {
       const fileType = getSupportedFileType(file)
-      if (!fileType) {
+      if (!fileType || (fileType.kind === 'image' && file.size > MAX_ANALYSIS_IMAGE_SIZE)) {
         rejectedNames.push(file.name)
         return
       }
@@ -490,6 +550,7 @@ function MissionUploadPage({ missions, onSave }) {
         file,
         kind: fileType.kind,
         typeLabel: fileType.label,
+        metadataText: '',
         previewUrl: URL.createObjectURL(file),
       })
     })
@@ -502,7 +563,7 @@ function MissionUploadPage({ missions, onSave }) {
     setFeedback(rejectedNames.length
       ? {
           type: 'error',
-          message: `Unsupported file${rejectedNames.length > 1 ? 's' : ''} skipped: ${rejectedNames.join(', ')}. Choose JPG, JPEG, PNG, WEBP, MP4, or MOV.`,
+          message: `Unsupported or oversized image${rejectedNames.length > 1 ? 's' : ''} skipped: ${rejectedNames.join(', ')}. Choose JPG, JPEG, PNG, WEBP, MP4, or MOV; analysis images must be 4 MB or smaller.`,
         }
       : null)
   }
@@ -511,6 +572,34 @@ function MissionUploadPage({ missions, onSave }) {
     setDetails((current) => ({ ...current, [field]: value }))
     setFieldErrors((current) => ({ ...current, [field]: '' }))
     setFeedback(null)
+  }
+
+  const updateFileMetadata = (fileId, value) => {
+    setFiles((current) => current.map((item) => item.id === fileId
+      ? { ...item, metadataText: value }
+      : item))
+    setFieldErrors((current) => ({ ...current, [`metadata-${fileId}`]: '' }))
+    setFeedback(null)
+  }
+
+  const importReferenceData = async (event) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setReferenceFeatureCollection(null)
+    setReferenceFileName('')
+    if (file.size > MAX_GEOJSON_SIZE) {
+      setReferenceError('GeoJSON file must be 2 MB or smaller.')
+      return
+    }
+    try {
+      const featureCollection = parseReferenceGeoJSON(await file.text())
+      setReferenceFeatureCollection(featureCollection)
+      setReferenceFileName(file.name)
+      setReferenceError('')
+    } catch (error) {
+      setReferenceError(error instanceof Error ? error.message : 'GeoJSON could not be imported.')
+    }
   }
 
   const removeFile = (fileId) => {
@@ -531,16 +620,33 @@ function MissionUploadPage({ missions, onSave }) {
   const handleSubmit = (event) => {
     event.preventDefault()
     const nextErrors = {}
+    const fileMetadata = new Map()
     if (!details.name.trim()) nextErrors.name = 'Enter a mission name.'
     if (!details.disasterType) nextErrors.disasterType = 'Select a disaster type.'
     if (!details.location.trim()) nextErrors.location = 'Enter a location.'
     if (!details.date) nextErrors.date = 'Select the mission date.'
     if (!files.length) nextErrors.files = 'Add at least one supported image or video file.'
+    if (referenceError) nextErrors.referenceData = referenceError
+    files.forEach((item) => {
+      try {
+        fileMetadata.set(item.id, parseUavMetadata(item.metadataText))
+      } catch (metadataError) {
+        nextErrors[`metadata-${item.id}`] = metadataError.message
+      }
+    })
 
     if (Object.keys(nextErrors).length) {
       setFieldErrors(nextErrors)
       setFeedback({ type: 'error', message: 'Review the required fields before submitting.' })
-      document.getElementById(Object.keys(nextErrors)[0] === 'files' ? 'mission-files' : `mission-${Object.keys(nextErrors)[0]}`)?.focus()
+      const firstError = Object.keys(nextErrors)[0]
+      const focusId = firstError === 'files'
+        ? 'mission-files'
+        : firstError === 'referenceData'
+          ? 'mission-reference-geojson'
+        : firstError.startsWith('metadata-')
+          ? `file-metadata-${firstError.slice('metadata-'.length)}`
+          : `mission-${firstError}`
+      document.getElementById(focusId)?.focus()
       return
     }
 
@@ -549,6 +655,8 @@ function MissionUploadPage({ missions, onSave }) {
       ...details,
       name: details.name.trim(),
       location: details.location.trim(),
+      referenceFeatureCollection,
+      referenceFileName,
       files: files.map(({ id, file, typeLabel }) => ({
         id,
         name: file.name,
@@ -556,11 +664,15 @@ function MissionUploadPage({ missions, onSave }) {
         type: typeLabel,
         kind: getSupportedFileType(file)?.kind,
         file,
+        metadata: fileMetadata.get(id),
       })),
       createdAt: new Date().toISOString(),
     })
     files.forEach(({ previewUrl }) => URL.revokeObjectURL(previewUrl))
     setFiles([])
+    setReferenceFeatureCollection(null)
+    setReferenceFileName('')
+    setReferenceError('')
     setDetails(initialMissionDetails)
     setFieldErrors({})
     setFeedback({
@@ -744,6 +856,20 @@ function MissionUploadPage({ missions, onSave }) {
                         <div className="mission-file-meta"><span>{item.typeLabel}</span><span>{formatFileSize(item.file.size)}</span></div>
                         <span className="file-processing-status"><span /> Ready for local processing</span>
                       </div>
+                      <div className="mission-file-metadata">
+                        <label htmlFor={`file-metadata-${item.id}`}>Capture metadata <span className="optional-label">OPTIONAL JSON</span></label>
+                        <textarea
+                          id={`file-metadata-${item.id}`}
+                          value={item.metadataText}
+                          onChange={(event) => updateFileMetadata(item.id, event.target.value)}
+                          placeholder='{"capturedAt":"2026-12-01T09:42:18Z","gnss":{"latitude":13.08,"longitude":80.27},"camera":{"yawDeg":90,"pitchDeg":-90,"rollDeg":0}}'
+                          rows="2"
+                          aria-invalid={Boolean(fieldErrors[`metadata-${item.id}`])}
+                          aria-describedby={fieldErrors[`metadata-${item.id}`] ? `file-metadata-help-${item.id} file-metadata-error-${item.id}` : `file-metadata-help-${item.id}`}
+                        />
+                        <small id={`file-metadata-help-${item.id}`}>Per-image timestamp, UAV GNSS and altitude, camera orientation, and complete intrinsics. GNSS maps this capture point only; no detection accuracy is inferred.</small>
+                        {fieldErrors[`metadata-${item.id}`] && <span className="field-error" id={`file-metadata-error-${item.id}`}>{fieldErrors[`metadata-${item.id}`]}</span>}
+                      </div>
                       <button className="remove-file-button" type="button" aria-label={`Remove ${item.file.name}`} onClick={() => removeFile(item.id)}><X size={16} /></button>
                     </li>
                   )
@@ -752,7 +878,26 @@ function MissionUploadPage({ missions, onSave }) {
             </div>
           )}
 
-          <div className="mission-privacy-note"><ShieldCheck size={15} /><span>Mission details and files stay in this browser session until you explicitly start AI analysis. Only the selected image is then sent to the server.</span></div>
+          <div className="mission-reference-import">
+            <label htmlFor="mission-reference-geojson">Road & critical-facility reference GeoJSON <span className="optional-label">OPTIONAL</span></label>
+            <input
+              id="mission-reference-geojson"
+              type="file"
+              accept=".geojson,application/geo+json,application/json"
+              onChange={importReferenceData}
+              aria-invalid={Boolean(referenceError)}
+              aria-describedby={referenceError ? 'mission-reference-help mission-reference-error' : 'mission-reference-help'}
+            />
+            <small id="mission-reference-help">Import a WGS84 GeoJSON FeatureCollection with road LineStrings and/or named facility Points (hospitals, clinics, fire/police stations, shelters). Max 2 MB; unsupported feature types are ignored.</small>
+            {referenceError && <span className="field-error" id="mission-reference-error" role="alert">{referenceError}</span>}
+            {referenceFeatureCollection && (
+              <span className="reference-import-status" role="status">
+                Imported {referenceFeatureCollection.features.length} road/facility feature(s) from {referenceFileName}. Source is user-provided; operational status is not verified.
+              </span>
+            )}
+          </div>
+
+          <div className="mission-privacy-note"><ShieldCheck size={15} /><span>Mission details and files stay in this browser session until you explicitly start AI analysis. Only the selected image and its optional capture metadata are then sent to the server.</span></div>
         </section>
 
         {feedback && (
@@ -779,7 +924,7 @@ function MissionUploadPage({ missions, onSave }) {
             {missions.map((mission) => (
               <li key={mission.id}>
                 <div><strong>{mission.name}</strong><span>{mission.disasterType} <i>·</i> {mission.location} <i>·</i> {mission.date}</span></div>
-                <span className="local-mission-files">{mission.files.length} {mission.files.length === 1 ? 'file' : 'files'} · local only</span>
+                <span className="local-mission-files">{mission.files.length} {mission.files.length === 1 ? 'file' : 'files'} · local only{mission.referenceFileName ? ` · ${mission.referenceFileName}` : ''}</span>
               </li>
             ))}
           </ul>
@@ -789,24 +934,40 @@ function MissionUploadPage({ missions, onSave }) {
   )
 }
 
-function ResponsePlanner() {
+function ResponsePlanner({ assessment, onNavigate }) {
+  const plan = assessment?.priority
+  const resources = assessment?.resourceRecommendations || []
   return (
     <section className="panel planner-panel" id="response-planner">
       <SectionHeading
-        eyebrow="RECOMMENDED ACTION"
+        eyebrow={assessment ? 'EVIDENCE-BASED RECOMMENDATION' : 'NO ANALYZED MISSION'}
         title="Response planner"
-        action={<span className="priority-badge"><span /> PRIORITY 1</span>}
+        action={<span className="priority-badge"><span />{plan?.priority || 'UNSCORED'}</span>}
       />
       <div className="planner-callout">
         <div className="planner-callout-icon"><HeartPulse size={17} /></div>
-        <div><strong>Search & rescue recommended</strong><p>North Riverside · Sector 04</p></div>
+        <div>
+          <strong>{resources[0]?.resource || 'No resource recommendation yet'}</strong>
+          <p>{assessment ? assessment.missionName : 'Submit and analyze mission imagery to create an evidence-based plan.'}</p>
+        </div>
       </div>
-      <div className="planner-stats">
-        <div><strong>8<span> personnel</span></strong><small>Suggested team</small></div>
-        <div><strong>ETA <span>12 min</span></strong><small>Nearest response unit</small></div>
-      </div>
-      <button className="plan-button" onClick={() => window.alert('DEMO: Response plan is ready for commander review.')}>Review response plan <ArrowUpRight size={15} /></button>
-      <div className="planner-note"><AlertTriangle size={13} /> Recommendation requires commander approval</div>
+      {plan?.reasons.map((reason) => (
+        <div className="planner-reason" key={reason.factor}>
+          <strong>{reason.factor} (+{reason.points})</strong>
+          <small>{reason.evidence}</small>
+        </div>
+      ))}
+      {assessment?.nearbyFacilities.status === 'available' && (
+        <div className="planner-reason">
+          <strong>Nearest imported facility: {assessment.nearbyFacilities.facilities[0].name}</strong>
+          <small>{assessment.nearbyFacilities.facilities[0].distanceKm.toFixed(2)} km straight-line from the capture point. Imported reference only; no route, safety, or current operational status is known.</small>
+        </div>
+      )}
+      {resources.length > 1 && <div className="planner-resource-list">{resources.slice(1).map(({ resource }) => <span key={resource}>{resource}</span>)}</div>}
+      <div className="planner-note"><AlertTriangle size={13} /> {plan?.scoringNote || 'No location, quantity, or ETA is inferred from sample data.'}</div>
+      <button type="button" className="plan-button" onClick={() => onNavigate('AI Analysis', 'ai-analysis')}>
+        {assessment ? 'Review assessment evidence' : 'Open AI analysis'} <ArrowUpRight size={15} />
+      </button>
     </section>
   )
 }
@@ -815,6 +976,10 @@ function App() {
   const [active, setActive] = useState('Command Center')
   const [menuOpen, setMenuOpen] = useState(false)
   const [missions, setMissions] = useState([])
+  const [assessments, setAssessments] = useState([])
+  const saveAssessment = (imageId, assessment) => {
+    setAssessments((current) => [assessment, ...current.filter((item) => item.imageId !== imageId)])
+  }
 
   const navigate = (label, target) => {
     setActive(label)
@@ -837,8 +1002,8 @@ function App() {
           <button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu size={20} /></button>
           <div className="breadcrumb"><span>RESQ AI</span><span className="breadcrumb-slash">/</span><strong>{active === 'Mission Upload' ? 'Mission Upload' : 'Operations'}</strong></div>
           <div className="topbar-right">
-            <div className="mission-status"><span className="live-dot" /><span>{active === 'Mission Upload' ? 'LOCAL WORKFLOW' : active === 'AI Analysis' ? 'IMAGE ANALYSIS' : 'MISSION ACTIVE'}</span></div>
-            <div className="system-health"><HeartPulse size={15} /><span>System health</span><strong>98.6%</strong></div>
+            <div className="mission-status"><span className={active === 'Mission Upload' || active === 'AI Analysis' ? 'live-dot' : 'demo-status-dot'} aria-hidden="true" /><span>{active === 'Mission Upload' ? 'LOCAL WORKFLOW' : active === 'AI Analysis' ? 'IMAGE ANALYSIS' : 'DEMO SAMPLE DATA'}</span></div>
+            <div className="system-health"><HeartPulse size={15} /><span>Demo environment</span></div>
             <button className="icon-button top-search" aria-label="Search"><Search size={18} /></button>
             <button className="icon-button notification-button" aria-label="Notifications"><span className="notification-dot" /><Radio size={18} /></button>
             <div className="top-avatar">JM</div>
@@ -851,16 +1016,16 @@ function App() {
             onSave={(mission) => setMissions((current) => [mission, ...current])}
           />
         ) : active === 'AI Analysis' ? (
-          <AnalysisPage missions={missions} onNavigate={navigate} />
+          <AnalysisPage missions={missions} assessments={assessments} onSaveAssessment={saveAssessment} onNavigate={navigate} />
         ) : (
         <div className="dashboard-content">
           <section className="page-intro">
             <div>
               <div className="page-kicker"><span className="demo-tag">DEMO</span><span className="kicker-divider" /><span>DECEMBER 01, 2026</span><span className="kicker-divider" /><span><Clock3 size={13} /> 09:42:18 UTC</span></div>
               <h1>Command center<span className="title-period">.</span></h1>
-              <p>Real-time intelligence for faster, coordinated disaster response.</p>
+              <p>Sample operational dashboard · submit imagery for mission-specific assessments.</p>
             </div>
-            <button className="mission-select"><span className="mission-select-icon"><Radio size={16} /></span><span><small>ACTIVE MISSION</small><strong>Coastal Flood Response</strong></span><ChevronDown size={15} /></button>
+            <div className="mission-select"><span className="mission-select-icon"><Radio size={16} /></span><span><small>SIMULATED SCENARIO</small><strong>Coastal Flood Response</strong></span></div>
           </section>
 
           <section className="stats-grid" aria-label="Mission statistics">
@@ -868,7 +1033,7 @@ function App() {
           </section>
 
           <div className="primary-grid">
-            <MapPanel />
+            <MapPanel assessments={assessments} missions={missions} />
             <AgentsPanel />
           </div>
 
@@ -876,7 +1041,7 @@ function App() {
             <ActivityTable />
             <div className="right-stack">
               <MissionUploadWidget onNavigate={() => navigate('Mission Upload', 'mission-upload')} />
-              <ResponsePlanner />
+              <ResponsePlanner assessment={assessments[0]} onNavigate={navigate} />
             </div>
           </div>
 

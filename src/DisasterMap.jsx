@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import L from 'leaflet'
 import { LocateFixed } from 'lucide-react'
-import { MapContainer, Marker, Polygon, Popup, TileLayer, useMap } from 'react-leaflet'
+import { GeoJSON, MapContainer, Marker, Polygon, Popup, TileLayer, useMap } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 
 const initialCenter = [13.0827, 80.2707]
@@ -14,12 +14,18 @@ const floodZone = [
   [13.071, 80.258],
 ]
 
-const categories = [
+const simulatedCategories = [
   { id: 'rescue', label: 'People requiring rescue', shortLabel: 'People', color: '#ed6864' },
   { id: 'building', label: 'Damaged buildings', shortLabel: 'Buildings', color: '#e8a34e' },
   { id: 'vehicle', label: 'Vehicles', shortLabel: 'Vehicles', color: '#6e9ff5' },
   { id: 'hospital', label: 'Hospitals', shortLabel: 'Hospitals', color: '#54c99b' },
   { id: 'shelter', label: 'Emergency shelters', shortLabel: 'Shelters', color: '#b28bed' },
+]
+
+const categories = [
+  ...simulatedCategories,
+  { id: 'capture', label: 'UAV capture points', shortLabel: 'UAV capture', color: '#66cbb0' },
+  { id: 'reference', label: 'Imported roads and facilities', shortLabel: 'Imported GeoJSON', color: '#e5b55c' },
 ]
 
 const simulatedMarkers = [
@@ -62,6 +68,16 @@ function RecenterButton() {
   )
 }
 
+function FitImportedBounds({ datasets }) {
+  const map = useMap()
+  useEffect(() => {
+    if (!datasets.length) return
+    const bounds = L.featureGroup(datasets.map(({ featureCollection }) => L.geoJSON(featureCollection))).getBounds()
+    if (bounds.isValid()) map.fitBounds(bounds.pad(0.15), { maxZoom: 14 })
+  }, [datasets, map])
+  return null
+}
+
 function MapFilters({ visibleCategories, onToggle }) {
   return (
     <div className="map-filters" aria-label="Map marker filters">
@@ -92,9 +108,53 @@ function MapLegend() {
   )
 }
 
-function DisasterMap() {
+function ImportedReferenceLayers({ datasets }) {
+  return datasets.map(({ missionName, fileName, featureCollection }) => (
+    <GeoJSON
+      key={`${missionName}:${fileName}`}
+      data={featureCollection}
+      style={(feature) => ({
+        color: feature.properties.resqKind === 'road' ? '#e5b55c' : '#58c8b3',
+        weight: feature.properties.resqKind === 'road' ? 3 : 2,
+        fillColor: '#58c8b3',
+        fillOpacity: 0.4,
+      })}
+      pointToLayer={(feature, latlng) => L.circleMarker(latlng, {
+        radius: 7,
+        color: '#164b45',
+        fillColor: '#58c8b3',
+        fillOpacity: 0.9,
+      })}
+      onEachFeature={(feature, layer) => {
+        const properties = feature.properties
+        const name = String(properties.name || properties.amenity || properties.highway || properties.resqKind)
+        const safeName = L.Util.escapeHTML(name)
+        const safeMission = L.Util.escapeHTML(String(missionName))
+        const safeFile = L.Util.escapeHTML(String(fileName))
+        layer.bindPopup(`<strong>Imported ${properties.resqKind}</strong><br>${safeName}<br>${safeMission} · ${safeFile}<br><small>USER-PROVIDED REFERENCE · STATUS UNVERIFIED</small>`)
+      }}
+    />
+  ))
+}
+
+function DisasterMap({ assessments = [], referenceDatasets = [] }) {
   const [visibleCategories, setVisibleCategories] = useState(() => new Set(categories.map(({ id }) => id)))
   const [tileStatus, setTileStatus] = useState('loading')
+  const capturePoints = assessments.flatMap((assessment) => {
+    const gnss = assessment.metadata?.gnss
+    if (!gnss || !Number.isFinite(gnss.latitude) || !Number.isFinite(gnss.longitude)
+      || gnss.latitude < -90 || gnss.latitude > 90 || gnss.longitude < -180 || gnss.longitude > 180) {
+      return []
+    }
+    return [{
+      id: assessment.imageId,
+      missionName: assessment.missionName,
+      imageName: assessment.imageName,
+      coordinates: [gnss.latitude, gnss.longitude],
+      capturedAt: assessment.metadata.capturedAt,
+      altitudeM: gnss.altitudeM,
+    }]
+  })
 
   useEffect(() => {
     if (tileStatus !== 'loading') return undefined
@@ -118,13 +178,14 @@ function DisasterMap() {
   return (
     <>
       <MapFilters visibleCategories={visibleCategories} onToggle={toggleCategory} />
-      <div className="map-canvas" aria-label="Interactive simulated disaster map centered on Chennai, India">
+      <div className="map-canvas" aria-label="Interactive disaster map centered on Chennai, India">
         <MapContainer
           center={initialCenter}
           zoom={13}
           scrollWheelZoom
           zoomControl
           className="leaflet-disaster-map"
+          aria-label="Interactive disaster response map"
         >
           <TileLayer
             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -135,6 +196,7 @@ function DisasterMap() {
               tileerror: () => setTileStatus((current) => current === 'ready' ? current : 'error'),
             }}
           />
+          {referenceDatasets.length > 0 && <FitImportedBounds datasets={referenceDatasets} />}
           <Polygon
             positions={floodZone}
             pathOptions={{
@@ -165,9 +227,25 @@ function DisasterMap() {
                 </Popup>
               </Marker>
             ))}
+          {visibleCategories.has('capture') && capturePoints.map((point) => (
+            <Marker key={point.id} position={point.coordinates} icon={markerIcons.capture}>
+              <Popup>
+                <div className="map-popup">
+                  <strong>UAV capture point</strong>
+                  <span><b>Mission:</b> {point.missionName}</span>
+                  <span><b>Image:</b> {point.imageName}</span>
+                  <span><b>Coordinates:</b> {point.coordinates.map((value) => value.toFixed(6)).join(', ')}</span>
+                  {point.capturedAt && <span><b>Captured:</b> {point.capturedAt}</span>}
+                  {point.altitudeM !== undefined && <span><b>Reported platform altitude:</b> {point.altitudeM} m (datum unverified)</span>}
+                  <small>USER-SUPPLIED GNSS · ACCURACY UNVERIFIED · NOT A DETECTION LOCATION</small>
+                </div>
+              </Popup>
+            </Marker>
+          ))}
+          {visibleCategories.has('reference') && <ImportedReferenceLayers datasets={referenceDatasets} />}
           <RecenterButton />
         </MapContainer>
-        <div className="map-top-label"><span className="map-status-pulse" /> SIMULATED DEMO DATA <span className="map-label-divider">·</span> CHENNAI, INDIA</div>
+        <div className="map-top-label"><span className="map-status-pulse" /> SIMULATED DEMO DATA{referenceDatasets.length > 0 && <> <span className="map-label-divider">·</span> USER-IMPORTED GEOJSON</>} <span className="map-label-divider">·</span> CHENNAI, INDIA</div>
         <MapLegend />
         {tileStatus === 'loading' && (
           <div className="map-message" role="status">Loading OpenStreetMap tiles…</div>

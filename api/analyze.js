@@ -3,6 +3,8 @@ import Busboy from 'busboy'
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import { Transform } from 'node:stream'
+import { orchestrateAssessment } from './agent-orchestration.js'
+import { parseUavMetadata } from '../src/lib/disaster-response.js'
 
 const MAX_IMAGE_SIZE = 4 * 1024 * 1024
 const MAX_REQUEST_SIZE = MAX_IMAGE_SIZE + 64 * 1024
@@ -19,8 +21,9 @@ const assessmentSchema = {
           category: { type: 'string', enum: ['people', 'vehicles', 'buildings', 'infrastructure', 'other'] },
           description: { type: 'string' },
           evidence: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
         },
-        required: ['category', 'description', 'evidence'],
+        required: ['category', 'description', 'evidence', 'confidence'],
         additionalProperties: false,
       },
     },
@@ -32,8 +35,9 @@ const assessmentSchema = {
           description: { type: 'string' },
           severity: { type: 'string', enum: ['none', 'low', 'moderate', 'high', 'critical', 'uncertain'] },
           evidence: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
         },
-        required: ['description', 'severity', 'evidence'],
+        required: ['description', 'severity', 'evidence', 'confidence'],
         additionalProperties: false,
       },
     },
@@ -44,8 +48,9 @@ const assessmentSchema = {
         properties: {
           description: { type: 'string' },
           evidence: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
         },
-        required: ['description', 'evidence'],
+        required: ['description', 'evidence', 'confidence'],
         additionalProperties: false,
       },
     },
@@ -55,8 +60,9 @@ const assessmentSchema = {
         level: { type: 'string', enum: ['low', 'moderate', 'high', 'critical', 'undetermined'] },
         explanation: { type: 'string' },
         evidence: { type: 'string' },
+        confidence: { type: 'number', minimum: 0, maximum: 1 },
       },
-      required: ['level', 'explanation', 'evidence'],
+      required: ['level', 'explanation', 'evidence', 'confidence'],
       additionalProperties: false,
     },
     recommendedActions: {
@@ -67,8 +73,9 @@ const assessmentSchema = {
           action: { type: 'string' },
           rationale: { type: 'string' },
           evidence: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
         },
-        required: ['action', 'rationale', 'evidence'],
+        required: ['action', 'rationale', 'evidence', 'confidence'],
         additionalProperties: false,
       },
     },
@@ -108,7 +115,7 @@ function readImage(request) {
     try {
       parser = Busboy({
         headers: request.headers,
-        limits: { fileSize: MAX_IMAGE_SIZE, files: 1, fields: 0, parts: 2 },
+        limits: { fileSize: MAX_IMAGE_SIZE, files: 1, fields: 1, fieldSize: 4096, parts: 3 },
       })
     } catch {
       reject(new RequestError(400, 'Send one image using multipart form data.'))
@@ -118,6 +125,7 @@ function readImage(request) {
 
     let fileCount = 0
     let image = null
+    let metadataText = null
     let requestError = null
     let totalBytes = 0
     const limiter = new Transform({
@@ -158,8 +166,14 @@ function readImage(request) {
       })
     })
 
-    parser.on('field', () => {
-      requestError = new RequestError(400, 'Only the image file is accepted.')
+    parser.on('field', (fieldName, value, info) => {
+      if (fieldName !== 'metadata' || metadataText !== null) {
+        requestError = new RequestError(400, 'Only one optional metadata field is accepted.')
+      } else if (info.valueTruncated) {
+        requestError = new RequestError(413, 'UAV metadata must be 4 KB or smaller.')
+      } else {
+        metadataText = value
+      }
     })
     parser.on('filesLimit', () => {
       requestError = new RequestError(400, 'Send exactly one image.')
@@ -186,7 +200,7 @@ function readImage(request) {
       } else if (!image.data.length) {
         reject(new RequestError(400, 'The uploaded image is empty.'))
       } else {
-        resolve(image)
+        resolve({ ...image, metadataText })
       }
     })
 
@@ -214,6 +228,13 @@ function boundedText(value, maxLength = 1000) {
   return value.trim()
 }
 
+function boundedConfidence(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error('Invalid model-reported confidence')
+  }
+  return value
+}
+
 function boundedList(value, maxLength, validateItem) {
   if (!Array.isArray(value) || value.length > maxLength) {
     throw new Error('Invalid assessment list')
@@ -221,7 +242,7 @@ function boundedList(value, maxLength, validateItem) {
   return value.map(validateItem)
 }
 
-function validateAssessment(value) {
+export function validateAssessment(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid assessment')
   }
@@ -241,6 +262,7 @@ function validateAssessment(value) {
         category: enumValue(item.category, ['people', 'vehicles', 'buildings', 'infrastructure', 'other']),
         description: boundedText(item.description, 500),
         evidence: boundedText(item.evidence, 500),
+        confidence: boundedConfidence(item.confidence),
       }
     }),
     visibleDamage: boundedList(value.visibleDamage, 30, (rawItem) => {
@@ -249,6 +271,7 @@ function validateAssessment(value) {
         description: boundedText(item.description, 500),
         severity: enumValue(item.severity, ['none', 'low', 'moderate', 'high', 'critical', 'uncertain']),
         evidence: boundedText(item.evidence, 500),
+        confidence: boundedConfidence(item.confidence),
       }
     }),
     possibleAffectedAreas: boundedList(value.possibleAffectedAreas, 30, (rawItem) => {
@@ -256,6 +279,7 @@ function validateAssessment(value) {
       return {
         description: boundedText(item.description, 500),
         evidence: boundedText(item.evidence, 500),
+        confidence: boundedConfidence(item.confidence),
       }
     }),
     rescueUrgency: (() => {
@@ -264,6 +288,7 @@ function validateAssessment(value) {
         level: enumValue(item.level, ['low', 'moderate', 'high', 'critical', 'undetermined']),
         explanation: boundedText(item.explanation, 1000),
         evidence: boundedText(item.evidence, 500),
+        confidence: boundedConfidence(item.confidence),
       }
     })(),
     recommendedActions: boundedList(value.recommendedActions, 30, (rawItem) => {
@@ -272,6 +297,7 @@ function validateAssessment(value) {
         action: boundedText(item.action, 500),
         rationale: boundedText(item.rationale, 500),
         evidence: boundedText(item.evidence, 500),
+        confidence: boundedConfidence(item.confidence),
       }
     }),
     uncertaintyAndLimitations: boundedList(value.uncertaintyAndLimitations, 20, (item) => boundedText(item, 500)),
@@ -310,6 +336,14 @@ export default async function handler(request, response) {
     return
   }
 
+  let metadata
+  try {
+    metadata = parseUavMetadata(uploadedImage.metadataText)
+  } catch (error) {
+    sendJson(response, 400, { error: error instanceof Error ? error.message : 'UAV metadata is invalid.' })
+    return
+  }
+
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) {
     sendJson(response, 503, { error: 'Gemini analysis is not configured on the server.' })
@@ -318,12 +352,13 @@ export default async function handler(request, response) {
 
   const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash'
   const prompt = [
-    'Assess this disaster-response image for visible evidence only. Return only the requested structured JSON.',
-    'Describe people, vehicles, buildings, infrastructure, and other relevant visible objects without estimating counts.',
-    'Describe visible damage and severity, possible affected areas using only positions within the image, rescue urgency, and practical emergency response actions.',
-    'Give specific visual evidence for every object, damage finding, affected area, urgency assessment, and action. If evidence is unclear, say so and use uncertain or undetermined.',
+    'Act as the Vision Agent in a disaster-response workflow. Assess this image for visible evidence only and return only the requested structured JSON.',
+    'Identify people, vehicles, buildings, roads, bridges, utilities, and other visible infrastructure. Describe visible building, road, and infrastructure damage; do not claim hidden structural conditions.',
+    'Describe possible affected areas using image-relative language only, rescue urgency, and practical emergency response actions.',
+    'Give specific visual evidence and a model self-assessed confidence from 0 to 1 for every object, damage finding, affected area, urgency assessment, and action. Confidence is uncalibrated and must not be presented as a probability.',
+    'If evidence is unclear, say so and use uncertain or undetermined; if no evidence supports a finding, return an empty list rather than guessing.',
     'Do not infer or invent GPS coordinates, geographic locations, casualty counts, identities, damage measurements, hidden conditions, or facts not established by the image.',
-    'Include meaningful uncertainty and limitations. Do not treat this image assessment as field verification.',
+    'Include meaningful uncertainty and limitations. Do not treat this image assessment as field verification. UAV or camera metadata is not evidence that locates an object in the image.',
   ].join(' ')
 
   try {
@@ -352,7 +387,7 @@ export default async function handler(request, response) {
       throw new Error('Empty Gemini response')
     }
     const analysis = validateAssessment(JSON.parse(generatedText))
-    sendJson(response, 200, { source: 'gemini', analysis })
+    sendJson(response, 200, { source: 'gemini', ...orchestrateAssessment(analysis, metadata) })
   } catch {
     sendJson(response, 502, { error: 'Gemini could not complete a valid image assessment. Please try again.' })
   }
